@@ -163,6 +163,8 @@ that takes a target temperature plus a sensor reporting the valve opening.
   weekly; an answer puts it back to daily. At the same time, the people listed in both
   `people` and `night_check` get one message with everything learnt since the day before
   (nothing is sent on a day with nothing new); "Not right" on it is logged.
+- **Too cold means too cold all day**: "too cold" at 19.8° also lifts any other daytime
+  entry (not the overnight one) whose learnt target is 19.8° or below, to above it.
 - **Fresh readings from valves**: a valve reports the temperature only when it moves or
   its setting changes. One wide open with a reading 45 minutes old, or in a warm-up about
   to be judged on a reading 10 minutes old, is set a step higher for a minute to make it

@@ -283,6 +283,7 @@ class Room:
         self.night_floor: float | None = None   # learnt: kept at least this warm overnight
         self.feedback_log: list[dict[str, Any]] = []
         self.parked = False      # heaters switched off by us while only the minimum is wanted
+        self.lift_checked = False
         self.unparking = False
 
     @property
@@ -384,6 +385,7 @@ class Room:
             "coast_seen": self.coast_seen,
             "ramp_ahead": self.ramp_ahead, "parked": self.parked, "one_off_checked": True,
             "stale_checked": True,
+            "lift_checked": True,
             "levels": self.levels.as_dict() if self.levels else None,
             "hold": (
                 {"until": self.override_until.isoformat(), "target": self.target}
@@ -439,6 +441,7 @@ class Room:
             # Once, on upgrading: warm-ups judged on readings hours old moved this room's
             # start time; begin again from what the room's model alone says.
             self.extra_lead = 0.0
+        self.lift_checked = bool(data.get("lift_checked"))
         self.trial = data.get("trial")
         self.floors = dict(data.get("floors", {}))
         self.tried = dict(data.get("tried", {}))
@@ -927,6 +930,56 @@ class HeatingController:
         past = [(temp, key) for at, temp, key in sorted(points) if at <= when]
         return past[-1][0] + room.comfort.get(past[-1][1], 0.0) if past else None
 
+    def _lift_awake(self, room: Room, felt: float, when: datetime, pressed: str) -> list[str]:
+        """Someone found `felt` too cold: no waking part of the day should aim below it.
+
+        Every schedule entry warmer than the room's overnight level whose learnt target is
+        at or below the temperature just called too cold is raised to above it. Newer word
+        from whoever is in the room outweighs an older turn-down at another time of day.
+        """
+        points = self._points(room, when.date())
+        if not points:
+            return []
+        night = min(temp for _, temp, _ in points)
+        lifted: list[str] = []
+        for _, base, key in points:
+            if key == pressed or base <= night or key in lifted:
+                continue
+            offset = room.comfort.get(key, 0.0)
+            if base + offset > felt:
+                continue
+            wanted = min(COMFORT_LIMIT, math.ceil((felt + COMFORT_STEP - base) * 2) / 2)
+            if wanted <= offset:
+                continue
+            room.comfort[key] = wanted
+            if room.trial is not None and room.trial["period"] == key:
+                self._end_trial(room, dt_util.now(), failed=True, revert=False)
+            lifted.append(key)
+        return lifted
+
+    def _replay_lift(self, room: Room, now: datetime) -> None:
+        """Once, on upgrading: apply the latest recent 'too cold' to the rest of the day."""
+        room.lift_checked = True
+        for item in reversed(room.feedback_log):
+            when = dt_util.parse_datetime(item.get("time") or "")
+            if when is None or now - when > FEEDBACK_MAX_AGE:
+                break
+            if item.get("feeling") != "too_cold" or item.get("night") or item.get("one_off"):
+                continue
+            if item.get("temperature") is None or item.get("period") is None:
+                continue
+            lifted = self._lift_awake(room, float(item["temperature"]), when, item["period"])
+            if lifted:
+                text = (
+                    f"{float(item['temperature']):.1f}° was called too cold, so "
+                    f"{', '.join(lifted)} now aims above it too"
+                )
+                room.auto_log = (room.auto_log + [
+                    {"time": now.isoformat(timespec="minutes"), "text": text}
+                ])[-AUTO_LOG_SIZE:]
+                _LOGGER.info("%s: %s", room.name, text)
+            return
+
     def _warmer_period_before(self, room: Room, when: datetime) -> str | None:
         """The most recent earlier schedule entry that was warmer than the one in force at `when`."""
         points: list[tuple[datetime, float, str]] = []
@@ -1335,6 +1388,8 @@ class HeatingController:
             self._update_warm(now)
             self._update_presence(now)
             for room in self.rooms.values():
+                if not room.lift_checked:
+                    self._replay_lift(room, now)
                 self._decide(room, now)
                 self._watch_warm_up(room, now)
                 if self.enabled and room.cycle:
@@ -1965,6 +2020,9 @@ class HeatingController:
             action = f"raised the {period} target by {room.comfort[period] - offset:+.1f}C"
             if step > COMFORT_STEP:
                 action += f", to above the {temp:.1f}C the room was at"
+            lifted = self._lift_awake(room, temp, when, period) if temp is not None else []
+            if lifted:
+                action += f"; {', '.join(lifted)} raised to above {temp:.1f}C too"
         else:
             room.comfort[period] = max(-COMFORT_LIMIT, offset - step)
             action = f"lowered the {period} target by {room.comfort[period] - offset:+.1f}C"
