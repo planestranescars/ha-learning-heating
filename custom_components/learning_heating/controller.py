@@ -70,6 +70,11 @@ CYCLE_SETTLE = timedelta(seconds=90)
 LEAD_STEP_H = 0.5
 MAX_EXTRA_LEAD_H = 3.0
 MIN_EXTRA_LEAD_H = -2.5
+# A valve reports the room's temperature only when it moves, so one left wide open through
+# a warm-up can show the reading from hours before. A warm-up is judged short or flat only
+# on a reading at most this old.
+JUDGE_FRESH = timedelta(minutes=30)
+FLAT_NOTE = "starting earlier would not help"
 MIN_LEAD_H = 0.5
 WARM_REACHED = 0.3        # within this of the target counts as having arrived
 EARLY_REACH_H = 0.25      # arriving this early means the warm-up started too soon
@@ -371,6 +376,7 @@ class Room:
             "cycle_coast": self.cycle_coast, "warm_up_started": self.warm_up_started,
             "coast_seen": self.coast_seen,
             "ramp_ahead": self.ramp_ahead, "parked": self.parked, "one_off_checked": True,
+            "stale_checked": True,
             "levels": self.levels.as_dict() if self.levels else None,
             "hold": (
                 {"until": self.override_until.isoformat(), "target": self.target}
@@ -420,6 +426,12 @@ class Room:
         self.parked = bool(data.get("parked"))
         if not data.get("one_off_checked"):
             self._forget_one_offs()
+        if not data.get("stale_checked") and any(
+            FLAT_NOTE in str(item.get("text")) for item in data.get("auto_log", [])
+        ):
+            # Once, on upgrading: warm-ups judged on readings hours old moved this room's
+            # start time; begin again from what the room's model alone says.
+            self.extra_lead = 0.0
         self.trial = data.get("trial")
         self.floors = dict(data.get("floors", {}))
         self.tried = dict(data.get("tried", {}))
@@ -1349,7 +1361,8 @@ class HeatingController:
         watch = room.watch
         if watch is not None and now >= watch["at"]:
             room.watch = None
-            self._judge_warm_up(room, now, watch, temp)
+            fresh = room.cycle is not None or (seen is not None and now - seen <= JUDGE_FRESH)
+            self._judge_warm_up(room, now, watch, temp if fresh else None)
             watch = None
         if room.override_until is not None or not room.occupied:
             room.watch = None
@@ -1367,7 +1380,10 @@ class HeatingController:
                 watch["ticks"] = watch.get("ticks", 0) + 1
                 if self._effective_valve(room) >= FULL_ON:
                     watch["full"] = watch.get("full", 0) + 1
-                if "hour_before" not in watch and temp is not None and now >= watch["at"] - timedelta(hours=1):
+                if (
+                    "hour_before" not in watch and temp is not None and seen is not None
+                    and now >= watch["at"] - timedelta(hours=1) and now - seen <= JUDGE_FRESH
+                ):
                     watch["hour_before"] = temp
             if watch["reached"] is None and temp is not None and room.target is not None \
                     and seen is not None and seen > watch["started"] \
@@ -1409,7 +1425,7 @@ class HeatingController:
             self._auto_note(
                 room, now,
                 f"it got no warmer than {temp:g}° by {at:%H:%M} with the heating full on, short of "
-                f"{watch['target']:g}°: starting earlier would not help, so it now starts "
+                f"{watch['target']:g}°: {FLAT_NOTE}, so it now starts "
                 f"{round(LEAD_STEP_H * 60)} min later",
             )
         elif (
@@ -1476,6 +1492,8 @@ class HeatingController:
             return False
         if room.target is None or room.target > room.setback or str(room.reason).startswith("pre-heating"):
             return False
+        if str(room.reason).startswith("coasting"):
+            return False   # easing off before the drop: switching off and on again would beep
         if room.quiet_window(now, QUIET_PREP) is not None:
             return False   # left as it should be for the quiet hours
         temp = _float(state.attributes.get("current_temperature"))

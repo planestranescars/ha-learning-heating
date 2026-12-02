@@ -82,7 +82,9 @@ that takes a target temperature plus a sensor reporting the valve opening.
   one still more than 0.7 °C short starts 30 minutes earlier, except a bedroom in the
   morning (only "too cold" from someone who slept there does that). A room that heated
   all but flat out for the whole warm-up and was barely rising in its last hour can get
-  no warmer in that weather: it starts 30 minutes later, not earlier. Each change
+  no warmer in that weather: it starts 30 minutes later, not earlier. A valve reports
+  the temperature only when it moves, so a warm-up is judged short only on a reading
+  less than 30 minutes old; otherwise it is left unjudged. Each change
   is reported on the target sensor as `last_auto_change`.
 - **How cold a room may get overnight is learnt**: a room down at its `setback`
   overnight (not a bedroom) that needed longer than `max_preheat_hours` to warm up is
