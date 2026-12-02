@@ -75,6 +75,12 @@ MIN_EXTRA_LEAD_H = -2.5
 # on a reading at most this old.
 JUDGE_FRESH = timedelta(minutes=30)
 FLAT_NOTE = "starting earlier would not help"
+# A valve answers a change of setting with its reading. One wide open with a reading this
+# old, or a warm-up about to be judged on an old one, is set a step higher for a minute.
+NUDGE_STALE = timedelta(minutes=45)
+NUDGE_EVERY = timedelta(minutes=60)
+NUDGE_BEFORE = timedelta(minutes=10)
+NUDGE_BACK_S = 60
 MIN_LEAD_H = 0.5
 WARM_REACHED = 0.3        # within this of the target counts as having arrived
 EARLY_REACH_H = 0.25      # arriving this early means the warm-up started too soon
@@ -253,6 +259,7 @@ class Room:
         self.override_until: datetime | None = None
         self.last_write: tuple[float, datetime] | None = None
         self.recent_writes: list[tuple[float, datetime]] = []
+        self.nudged_at: datetime | None = None
         self.resume_requested = False
         self.event_at: datetime | None = None
         self.plan_hold: tuple[str, datetime] | None = None
@@ -1336,6 +1343,7 @@ class HeatingController:
                     self._trials(room, now)
                 elif self.enabled:
                     await self._async_apply(room, now)
+                    await self._async_nudge(room, now)
                     await self._async_boost(room, now)
                     self._trials(room, now)
                 if room.zone is None and not room.cycle:
@@ -1485,6 +1493,62 @@ class HeatingController:
         if not resume and room.last_write and room.last_write[0] == room.setpoint and now - room.last_write[1] < WRITE_RETRY:
             return
         await self._async_write(room, state, now)
+
+    async def _async_nudge(self, room: Room, now: datetime) -> None:
+        """Get a fresh reading from a valve whose own has not changed for a while."""
+        if room.zone is None or room.sensor or room.cycle or room.override_until is not None:
+            return
+        if room.target is None or room.quiet_window(now):
+            return
+        state = self.hass.states.get(room.climate)
+        if state is None or state.state != HVACMode.HEAT:
+            return
+        seen = room.learner.last_temp_time
+        age = now - dt_util.utc_from_timestamp(seen) if seen is not None else NUDGE_STALE * 10
+        watch = room.watch
+        judging = (
+            watch is not None and str(room.reason).startswith("pre-heating")
+            and timedelta() < watch["at"] - now <= NUDGE_BEFORE and age > NUDGE_BEFORE
+        )
+        stuck = room.valve_open >= FULL_ON and age > NUDGE_STALE
+        if not (judging or stuck):
+            return
+        if room.nudged_at is not None and now - room.nudged_at < (NUDGE_BEFORE if judging else NUDGE_EVERY):
+            return
+        current = _float(state.attributes.get(ATTR_TEMPERATURE))
+        if current is None:
+            return
+        step = _float(state.attributes.get("target_temp_step")) or 0.5
+        nudge = current + step if current + step <= 30 else current - step
+        room.nudged_at = now
+        room.recent_writes += [(nudge, now), (current, now)]
+        try:
+            await self.hass.services.async_call(
+                "climate", "set_temperature", {"entity_id": room.climate, ATTR_TEMPERATURE: nudge},
+                blocking=True,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.debug("Could not nudge %s: %s", room.name, err)
+            return
+        _LOGGER.debug("%s: nudged for a fresh reading (last one %s old)", room.name, age)
+        async_call_later(self.hass, NUDGE_BACK_S, partial(self._async_nudge_back, room, nudge))
+
+    async def _async_nudge_back(self, room: Room, nudge: float, _now: datetime) -> None:
+        state = self.hass.states.get(room.climate)
+        if state is None or state.state in BAD_STATES or room.override_until is not None:
+            return
+        current = _float(state.attributes.get(ATTR_TEMPERATURE))
+        value = room.setpoint if room.setpoint is not None else room.target
+        if current is None or value is None or abs(current - nudge) >= 0.25:
+            return   # changed since, by us or by hand: leave it
+        room.recent_writes.append((value, dt_util.now()))
+        try:
+            await self.hass.services.async_call(
+                "climate", "set_temperature", {"entity_id": room.climate, ATTR_TEMPERATURE: value},
+                blocking=True,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning("Could not set %s back after a nudge: %s", room.name, err)
 
     def _park_wanted(self, room: Room, state: State, now: datetime) -> bool:
         """Electric heaters with nothing to do but hold the minimum: better off."""

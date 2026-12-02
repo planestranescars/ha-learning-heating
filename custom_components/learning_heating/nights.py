@@ -3,14 +3,15 @@
 Each person listed gets a notification on their phone with three answers: too cold,
 fine, too warm. The answer is learnt from (see HeatingController.async_night_feedback)
 and remembered against the room they said they slept in. Once someone has had enough
-good nights in a row, or has left the question unanswered for a week, they are not
-asked again until something is reported wrong in their room. The same answers can be
+good nights in a row, they are not asked again until something is reported wrong in
+their room. Questions left unanswered are asked less and less often, down to once a
+week, but never stop. The same answers can be
 given at any time with each bedroom's buttons.
 """
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import Event, HomeAssistant, callback
@@ -28,8 +29,13 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 ACTION = "LEARNING_HEATING_NIGHT"
+DIGEST_ACTION = "LEARNING_HEATING_DIGEST"
+DIGEST_LINES = 12
 GOOD_NIGHTS = 4       # nights in a row reported fine before the question stops
-IGNORED_NIGHTS = 7    # questions in a row left unanswered before it stops
+# Left unanswered, the question is asked daily this many times, then after 2, 4, ... days,
+# up to once a week.
+DAILY_IGNORED = 3
+MAX_GAP_DAYS = 7
 ANSWERS = {"too_cold": "Too cold", "fine": "Fine", "too_hot": "Too warm"}
 # Android fixes a channel's importance when it is first used, so a channel that began
 # quiet stays quiet: the question has a channel of its own that pops up. Moving to a new
@@ -74,8 +80,8 @@ class Sleeper:
         if self.channel != CHANNEL:
             # Asked where it could not be seen: none of that counts as ignored.
             self.ignored = 0
-            if self.good < GOOD_NIGHTS:
-                self.settled = False
+        if self.good < GOOD_NIGHTS:
+            self.settled = False   # stopped for going unanswered, as it once did: ask again
 
     def unsettle(self) -> None:
         self.settled = False
@@ -97,9 +103,13 @@ class NightCheck:
                 room = self.bedrooms[0] if self.bedrooms else None
             self.sleepers[person] = Sleeper(person, settings["notify"], room)
         self._store: Store = Store(hass, 1, f"{DOMAIN}.nights")
+        self.last_digest: str | None = None
+        self.disputed: list[str] = []   # summaries someone said were not right
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
+        self.last_digest = data.get("last_digest")
+        self.disputed = list(data.get("disputed", []))[-20:]
         for person, saved in data.get("people", {}).items():
             if person in self.sleepers:
                 self.sleepers[person].load(saved, self.bedrooms)
@@ -141,18 +151,63 @@ class NightCheck:
                 sleeper.waiting = today
                 continue
             await self._async_ask_one(sleeper, today, save=False)
+        await self._async_digest()
         self._save()
+
+    def _learnt_since(self, since: datetime) -> list[str]:
+        lines: list[tuple[str, str]] = []
+        for room in self.controller.rooms.values():
+            entries = [(e.get("time"), e.get("text")) for e in room.auto_log]
+            entries += [(e.get("time"), e.get("action")) for e in room.feedback_log]
+            for when, text in entries:
+                at = dt_util.parse_datetime(when or "")
+                if at is not None and at > since and text:
+                    lines.append((at.isoformat(), f"{room.name}: {text}"))
+        return [text for _, text in sorted(lines)]
+
+    async def _async_digest(self) -> None:
+        """Once a day, tell the household's own people what the heating has learnt."""
+        now = dt_util.now()
+        since = dt_util.parse_datetime(self.last_digest or "") or now - timedelta(days=1)
+        self.last_digest = now.isoformat(timespec="minutes")
+        lines = self._learnt_since(since)
+        if not lines:
+            return
+        more = len(lines) - DIGEST_LINES
+        text = "\n".join(f"• {line}" for line in lines[:DIGEST_LINES])
+        if more > 0:
+            text += f"\n… and {more} more on the heating page"
+        stamp = dt_util.as_local(now).date().isoformat()
+        for sleeper in self.sleepers.values():
+            if sleeper.person not in self.controller.people:
+                continue
+            domain, _, service = sleeper.notify.partition(".")
+            if not service:
+                domain, service = "notify", domain
+            data: dict[str, Any] = {
+                "tag": f"{DOMAIN}_digest", "channel": CHANNEL, "importance": "default",
+                "actions": [{"action": f"{DIGEST_ACTION}|{stamp}", "title": "Not right"}],
+            }
+            if self.open:
+                data["clickAction"] = data["url"] = self.open
+            try:
+                await self.hass.services.async_call(
+                    domain, service,
+                    {"title": "Heating: what I learnt", "message": text, "data": data},
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.warning("Could not send the heating summary: %s", err)
 
     async def _async_ask_one(self, sleeper: Sleeper, today: str, save: bool = True) -> None:
         if sleeper.settled or sleeper.room is None or today in (sleeper.asked, sleeper.answered):
             return
         if sleeper.asked is not None and sleeper.answered != sleeper.asked:
-            sleeper.ignored += 1
-            if sleeper.ignored >= IGNORED_NIGHTS:
-                sleeper.settled = True
-                if save:
-                    self._save()
+            # Unanswered: wait longer each time before asking again.
+            gap = min(MAX_GAP_DAYS, 2 ** max(0, sleeper.ignored + 1 - DAILY_IGNORED))
+            if (date.fromisoformat(today) - date.fromisoformat(sleeper.asked)).days < gap:
                 return
+            sleeper.ignored += 1
         room = self.controller.rooms[sleeper.room]
         await self._async_send(sleeper, f"How was last night in {room.name}?", ask=True)
         sleeper.asked = today
@@ -186,6 +241,11 @@ class NightCheck:
     @callback
     def _on_action(self, event: Event) -> None:
         parts = str(event.data.get("action", "")).split("|")
+        if len(parts) == 2 and parts[0] == DIGEST_ACTION:
+            self.disputed = (self.disputed + [parts[1]])[-20:]
+            _LOGGER.warning("The heating summary of %s was marked not right", parts[1])
+            self._save()
+            return
         if len(parts) != 4 or parts[0] != ACTION or parts[3] not in ANSWERS:
             return
         _, person, room, answer = parts
@@ -244,6 +304,10 @@ class NightCheck:
 
     def _save(self) -> None:
         self._store.async_delay_save(
-            lambda: {"people": {p: s.as_dict() for p, s in self.sleepers.items()}}, 10
+            lambda: {
+                "people": {p: s.as_dict() for p, s in self.sleepers.items()},
+                "last_digest": self.last_digest, "disputed": self.disputed,
+            },
+            10,
         )
         async_dispatcher_send(self.hass, SIGNAL_UPDATE)

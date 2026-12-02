@@ -158,8 +158,15 @@ that takes a target temperature plus a sensor reporting the valve opening.
   `night_check`, each person listed is asked on their phone each morning (at `at`, while
   they are not away) about the bedroom they sleep in, shown and changed with
   `select.<person>_sleeps_in`, and can answer from the notification. After 4 good nights
-  in a row, or a week of unanswered questions, they are not asked again until a bad
-  night is reported for their room. The same is available as the `night_feedback`
+  in a row they are not asked again until a bad night is reported for their room. A
+  question left unanswered is asked daily three times, then after 2 and 4 days, then
+  weekly; an answer puts it back to daily. At the same time, the people listed in both
+  `people` and `night_check` get one message with everything learnt since the day before
+  (nothing is sent on a day with nothing new); "Not right" on it is logged.
+- **Fresh readings from valves**: a valve reports the temperature only when it moves or
+  its setting changes. One wide open with a reading 45 minutes old, or in a warm-up about
+  to be judged on a reading 10 minutes old, is set a step higher for a minute to make it
+  report. The same is available as the `night_feedback`
   service.
 - **Weekday and weekend schedules**: give a room's schedule as two mappings under
   `weekdays` and `weekends`.
