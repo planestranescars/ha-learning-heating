@@ -25,6 +25,7 @@ ROOM_SCHEMA = vol.Schema(
         vol.Required("climate"): cv.entity_id,
         vol.Optional("sensor"): cv.entity_id,
         vol.Optional("gains_power"): cv.entity_id,
+        vol.Optional("heater_power"): cv.entity_id,
         vol.Optional("valve"): cv.entity_id,
         vol.Optional("zone"): cv.string,
         vol.Optional("boost"): cv.entity_id,

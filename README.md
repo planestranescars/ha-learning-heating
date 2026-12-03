@@ -173,6 +173,14 @@ that takes a target temperature plus a sensor reporting the valve opening.
   the model learns how much. Readings taken while the room's own heater runs are skipped,
   so a sensor on the whole circuit is fine. Each warm-up is also scored against what the
   model and the learnt warm-up speed predicted; the start time follows the nearer one.
+- **Heater power** (optional, per room with its own heater): `heater_power: sensor.x`
+  names a power sensor whose reading includes the heater (it may be the `gains_power`
+  sensor). The model then sees how hard the heater works, as a share of the most it has
+  been seen to draw, rather than just on or off.
+- **The building's fabric**: the model has the room's air and its walls and furniture as
+  two parts. Air warms quickly and settles towards the fabric, which moves over hours, so
+  a well-insulated room can warm fast and cool slowly. Where the fabric makes no
+  difference the model learns that and behaves as before.
 - **Sensors that report often**: a room sensor reporting every few minutes is learnt
   from over spans of at least 9 minutes, so warm-ups count, not only quiet spells.
 - **Fresh readings from valves**: a valve reports the temperature only when it moves or

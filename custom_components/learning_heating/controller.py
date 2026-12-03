@@ -216,6 +216,11 @@ class Room:
         self.sensor: str | None = conf.get("sensor")
         # Power of the room's other electrical load (computers and the like), which warms it.
         self.gains_power: str | None = conf.get("gains_power")
+        # A power reading that includes the room's own heater (it may be the same sensor as
+        # gains_power): how hard the heater works, as a share of the most it has drawn.
+        self.heater_power: str | None = conf.get("heater_power")
+        self.heater_peak: float | None = None
+        self.background_w = 0.0
         self.lead_err: dict[str, float] = {}   # how far out each way of timing warm-ups has been
         self.bedroom: bool = conf.get("bedroom", False)
         self.reads_high: dict[str, Any] | None = conf.get("valve_reads_high")
@@ -397,6 +402,7 @@ class Room:
             "coast_seen": self.coast_seen,
             "ramp_ahead": self.ramp_ahead, "parked": self.parked, "one_off_checked": True,
             "warm_rate": self.warm_rate, "lead_err": self.lead_err,
+            "heater_peak": self.heater_peak,
             "stale_checked": True,
             "lift_checked": True,
             "levels": self.levels.as_dict() if self.levels else None,
@@ -471,6 +477,7 @@ class Room:
         self.warm_up_started = data.get("warm_up_started")
         self.ramp_ahead = float(data.get("ramp_ahead", RAMP_AHEAD))
         self.warm_rate = data.get("warm_rate")
+        self.heater_peak = data.get("heater_peak")
         self.lead_err = {k: float(v) for k, v in (data.get("lead_err") or {}).items()}
         if self.levels is not None:
             self.levels.load(data.get("levels"))
@@ -597,6 +604,12 @@ class HeatingController:
         track(list(climates), callback(lambda e: self._on_climate(climates[e.data["entity_id"]], e)))
         sensors = {room.sensor: room for room in self.rooms.values() if room.sensor}
         gains = {room.gains_power: room for room in self.rooms.values() if room.gains_power}
+        drawn = {
+            room.heater_power: room for room in self.rooms.values()
+            if room.heater_power and room.heater_power != room.gains_power
+        }
+        if drawn:
+            track(list(drawn), callback(lambda e: self._on_drawn(drawn[e.data["entity_id"]], e)))
         if gains:
             track(list(gains), callback(lambda e: self._on_gains(gains[e.data["entity_id"]], e)))
             for entity, room in gains.items():
@@ -677,8 +690,33 @@ class HeatingController:
     def _effective_valve(self, room: Room) -> float:
         """How hard the room is being heated, from 0 to 1."""
         if room.zone is None:
-            return self._heater_output(room)[0]
+            share = self._heater_output(room)[0]
+            measured = self._measured_heater(room) if share > 0 else None
+            return share if measured is None else measured
         return room.valve_open if self._zone_on.get(room.zone) else 0.0
+
+    def _measured_heater(self, room: Room) -> float | None:
+        """The heater's draw as a share of the most it has been seen to draw."""
+        if not room.heater_power:
+            return None
+        watts = self._watts(self.hass.states.get(room.heater_power))
+        if watts is None:
+            return None
+        if room.heater_power == room.gains_power:
+            watts -= room.background_w
+        watts = max(0.0, watts)
+        if room.heater_peak is None or watts > room.heater_peak:
+            room.heater_peak = watts
+        return min(1.0, watts / room.heater_peak) if room.heater_peak > 0 else None
+
+    @staticmethod
+    def _watts(state: State | None) -> float | None:
+        if state is None or state.state in BAD_STATES:
+            return None
+        watts = _float(state.state)
+        if watts is not None and str(state.attributes.get("unit_of_measurement", "W")).lower() == "kw":
+            watts *= 1000
+        return watts
 
     def _heater_output(self, room: Room) -> tuple[float, float]:
         """For a room of self-regulating heaters: share of full output, and estimated watts."""
@@ -784,20 +822,27 @@ class HeatingController:
     def _set_gains(self, room: Room, state: State | None, now: float) -> None:
         """The room's other electrical load, in kW. A reading taken while the room's own
         heater runs is skipped, as it may include the heater itself."""
-        if state is None or state.state in BAD_STATES or self._effective_valve(room) > 0:
+        if self._heater_output(room)[0] > 0:
             return
-        watts = _float(state.state)
+        watts = self._watts(state)
         if watts is None:
             return
-        if str(state.attributes.get("unit_of_measurement", "W")).lower() == "kw":
-            watts *= 1000
-        room.learner.set_equip(now, max(0.0, watts) / 1000)
+        room.background_w = max(0.0, watts)
+        room.learner.set_equip(now, room.background_w / 1000)
 
     @callback
     def _on_gains(self, room: Room, event: Event) -> None:
         new: State | None = event.data["new_state"]
         if new is not None:
             self._set_gains(room, new, new.last_updated.timestamp())
+            if room.heater_power == room.gains_power:
+                room.learner.set_valve(new.last_updated.timestamp(), self._effective_valve(room))
+
+    @callback
+    def _on_drawn(self, room: Room, event: Event) -> None:
+        new: State | None = event.data["new_state"]
+        if new is not None:
+            room.learner.set_valve(new.last_updated.timestamp(), self._effective_valve(room))
 
     @callback
     def _on_sensor(self, room: Room, event: Event) -> None:
