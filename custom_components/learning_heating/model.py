@@ -204,6 +204,11 @@ class Tracker:
         self.time: float | None = None
         self.last_temp: float | None = None
         self.last_temp_time: float | None = None
+        # The report the current sample runs from. A sensor reporting every few minutes
+        # moves the latest report on without ending the sample, so a warm-up of many
+        # small steps still teaches the model how fast the room warms.
+        self.anchor_temp: float | None = None
+        self.anchor_time: float | None = None
         self.estimate: float | None = None
         self.sun = 0.0
         self.wind = 0.0
@@ -247,19 +252,23 @@ class Tracker:
         """Record a temperature report; returns the a-priori error if it produced a sample."""
         self.advance(now)
         error = None
-        if self.last_temp is not None and self.last_temp_time is not None:
-            hours = (now - self.last_temp_time) / 3600
-            if MIN_INTERVAL_H <= hours <= MAX_INTERVAL_H and self._covered >= 0.95 * hours:
-                outdoor_mean = self._outdoor_integral / self._covered
-                x_loss = ((self.last_temp + temp) / 2 - outdoor_mean) * hours
-                wind_mean = self._wind_integral / self._covered
-                error = self.model.update(
-                    self._heat, x_loss, hours, temp - self.last_temp,
-                    self._sun_integral, x_loss * wind_mean,
-                )
         self.last_temp = temp
         self.last_temp_time = now
         self.estimate = temp
+        if self.anchor_temp is not None and self.anchor_time is not None:
+            hours = (now - self.anchor_time) / 3600
+            if hours < MIN_INTERVAL_H:
+                return None
+            if hours <= MAX_INTERVAL_H and self._covered >= 0.95 * hours:
+                outdoor_mean = self._outdoor_integral / self._covered
+                x_loss = ((self.anchor_temp + temp) / 2 - outdoor_mean) * hours
+                wind_mean = self._wind_integral / self._covered
+                error = self.model.update(
+                    self._heat, x_loss, hours, temp - self.anchor_temp,
+                    self._sun_integral, x_loss * wind_mean,
+                )
+        self.anchor_temp = temp
+        self.anchor_time = now
         self._heat = 0.0
         self._outdoor_integral = 0.0
         self._sun_integral = 0.0
@@ -330,10 +339,10 @@ class RoomLearner:
 
     def observe(self, now: float, temp: float) -> None:
         first = self.trackers[0]
-        if first.last_temp is not None and first.last_temp_time is not None:
-            hours = (now - first.last_temp_time) / 3600
+        if first.anchor_temp is not None and first.anchor_time is not None:
+            hours = (now - first.anchor_time) / 3600
             if MIN_INTERVAL_H <= hours <= MAX_INTERVAL_H:
-                sq = min((temp - first.last_temp) ** 2, 9.0)
+                sq = min((temp - first.anchor_temp) ** 2, 9.0)
                 self.naive_mse = sq if self.naive_mse is None else 0.97 * self.naive_mse + 0.03 * sq
         for t in self.trackers:
             t.observe(now, temp)
@@ -359,7 +368,10 @@ class RoomLearner:
         return best.model.simulate(best.estimate, best.radiator, hours, u, outdoor_at, sun_at, wind_at)
 
     def as_dict(self) -> dict:
-        return {"models": [m.as_dict() for m in self.models], "naive_mse": self.naive_mse}
+        return {
+            "models": [m.as_dict() for m in self.models], "naive_mse": self.naive_mse,
+            "anchored": True,
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> RoomLearner:

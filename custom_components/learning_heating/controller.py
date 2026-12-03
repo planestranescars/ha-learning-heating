@@ -51,6 +51,10 @@ WRITE_RETRY = timedelta(minutes=10)
 OWN_WRITE_WINDOW = timedelta(minutes=15)
 OVERRIDE_FALLBACK = timedelta(hours=4)
 FALLBACK_LEAD_H = 1.0
+# Until a room's model predicts well, a room with its own heater learns how many degrees an
+# hour its warm-ups manage, and starts each one from how far the room has to go.
+RATE_WEIGHT = 0.3
+RATE_SLACK_H = 0.25
 # A warm-up aims to arrive on time, not early: a room warming while people are still
 # asleep wakes them, and a little short at the change does less harm.
 LEAD_MARGIN = 1.0
@@ -256,6 +260,8 @@ class Room:
         self.next_change: datetime | None = None
         self.next_target: float | None = None
         self.lead_hours: float | None = None
+        self.warm_rate: float | None = None   # degrees an hour a warm-up has managed
+        self.lead_by_rate = False
         self.override_until: datetime | None = None
         self.last_write: tuple[float, datetime] | None = None
         self.recent_writes: list[tuple[float, datetime]] = []
@@ -384,6 +390,7 @@ class Room:
             "cycle_coast": self.cycle_coast, "warm_up_started": self.warm_up_started,
             "coast_seen": self.coast_seen,
             "ramp_ahead": self.ramp_ahead, "parked": self.parked, "one_off_checked": True,
+            "warm_rate": self.warm_rate,
             "stale_checked": True,
             "lift_checked": True,
             "levels": self.levels.as_dict() if self.levels else None,
@@ -457,6 +464,7 @@ class Room:
             self.cycle_coast = self.coast_seen[0]
         self.warm_up_started = data.get("warm_up_started")
         self.ramp_ahead = float(data.get("ramp_ahead", RAMP_AHEAD))
+        self.warm_rate = data.get("warm_rate")
         if self.levels is not None:
             self.levels.load(data.get("levels"))
         # A temperature set by hand outlives a restart.
@@ -534,6 +542,14 @@ class HeatingController:
                 self.rooms[slug].load_comfort(saved)
         for slug, saved in data.get("rooms", {}).items():
             if slug in self.rooms:
+                room = self.rooms[slug]
+                if room.sensor and not saved.get("anchored"):
+                    # Once, on upgrading: this room's model only ever learnt from the room
+                    # standing still (its sensor's frequent reports dropped every warm-up), and
+                    # its warm-up lead was learnt on top of a fixed guess. Start both afresh.
+                    room.extra_lead = 0.0
+                    _LOGGER.info("%s: learning how the room warms afresh", room.name)
+                    continue
                 try:
                     self.rooms[slug].learner = RoomLearner.from_dict(saved)
                 except (KeyError, TypeError, ValueError):
@@ -1007,6 +1023,7 @@ class HeatingController:
         base = past[-1][1] if past else room.setback
         room.next_change, room.next_target = upcoming[0] if upcoming else (None, None)
         room.lead_hours = None
+        room.lead_by_rate = False
 
         if room.override_until is not None:
             if now < room.override_until:
@@ -1335,6 +1352,9 @@ class HeatingController:
                 lead = self.max_preheat if need is None else min(
                     self.max_preheat, need * LEAD_MARGIN + LEAD_SLACK_H
                 )
+            elif room.cycle and room.warm_rate and learner.last_temp is not None:
+                lead = max(0.0, temp - learner.last_temp) / room.warm_rate + RATE_SLACK_H
+                room.lead_by_rate = True
             elif room.cycle:
                 lead = room.cycle["lead_minutes"] / 60
             else:
@@ -1437,6 +1457,7 @@ class HeatingController:
                 watch = room.watch = {
                     "at": room.event_at, "target": room.target, "reached": None, "started": now,
                     "from": temp, "base": self._scheduled_at(room, now),
+                    "by_rate": room.lead_by_rate,
                 }
                 room.warm_up_started = now.isoformat(timespec="minutes")
             if room.cycle is None:
@@ -1463,6 +1484,22 @@ class HeatingController:
         reached = watch["reached"]
         at = watch["at"]
         early_by = (at - reached).total_seconds() / 3600 if reached is not None else 0.0
+        if room.cycle and reached is not None and watch.get("from") is not None:
+            took = (reached - watch["started"]).total_seconds() / 3600
+            rise = watch["target"] - WARM_REACHED - watch["from"]
+            if took >= 0.25 and rise >= 0.5:
+                rate = rise / took
+                before = room.warm_rate
+                room.warm_rate = rate if before is None else before + RATE_WEIGHT * (rate - before)
+                self._auto_note(
+                    room, now, f"warmed {rise + WARM_REACHED:.1f}° in {round(took * 60)} min: "
+                    f"now reckons on {room.warm_rate:.1f}° an hour",
+                )
+                if watch.get("by_rate") or before is None:
+                    # The start time comes from the rate now; no separate head start.
+                    room.extra_lead = 0.0
+                    self._store.async_delay_save(self._data, SAVE_DELAY_S)
+                    return
         if room.night_floor != floor and early_by < EARLY_REACH_H:
             # A warmer night changes how long the warm-up needs: learn the lead afresh
             # from there rather than from what the colder night needed. Arriving early

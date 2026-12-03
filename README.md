@@ -165,6 +165,11 @@ that takes a target temperature plus a sensor reporting the valve opening.
   (nothing is sent on a day with nothing new); "Not right" on it is logged.
 - **Too cold means too cold all day**: "too cold" at 19.8° also lifts any other daytime
   entry (not the overnight one) whose learnt target is 19.8° or below, to above it.
+- **Warm-up speed**: until a room's model is good enough, a room with its own heater
+  (`cycle`) learns how many degrees an hour its warm-ups manage, and starts each one from
+  how far the room is below the target, not a fixed time ahead.
+- **Sensors that report often**: a room sensor reporting every few minutes is learnt
+  from over spans of at least 9 minutes, so warm-ups count, not only quiet spells.
 - **Fresh readings from valves**: a valve reports the temperature only when it moves or
   its setting changes. One wide open with a reading 45 minutes old, or in a warm-up about
   to be judged on a reading 10 minutes old, is set a step higher for a minute to make it
