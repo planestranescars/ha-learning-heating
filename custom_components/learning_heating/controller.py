@@ -1460,13 +1460,15 @@ class HeatingController:
             return
         floor = room.night_floor
         self._learn_floor(room, now, watch)
-        if room.night_floor != floor:
-            # A warmer night changes how long the warm-up needs: learn the lead afresh
-            # from there rather than from what the colder night needed.
-            self._store.async_delay_save(self._data, SAVE_DELAY_S)
-            return
         reached = watch["reached"]
         at = watch["at"]
+        early_by = (at - reached).total_seconds() / 3600 if reached is not None else 0.0
+        if room.night_floor != floor and early_by < EARLY_REACH_H:
+            # A warmer night changes how long the warm-up needs: learn the lead afresh
+            # from there rather than from what the colder night needed. Arriving early
+            # is still learnt: a room that never cooled to the floor started far too soon.
+            self._store.async_delay_save(self._data, SAVE_DELAY_S)
+            return
         if reached is not None:
             early = (at - reached).total_seconds() / 3600
             if early >= EARLY_REACH_H and room.extra_lead > MIN_EXTRA_LEAD_H:
