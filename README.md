@@ -168,6 +168,11 @@ that takes a target temperature plus a sensor reporting the valve opening.
 - **Warm-up speed**: until a room's model is good enough, a room with its own heater
   (`cycle`) learns how many degrees an hour its warm-ups manage, and starts each one from
   how far the room is below the target, not a fixed time ahead.
+- **Other electrical load** (optional, per room): `gains_power: sensor.x` names a power
+  sensor (W or kW) for the room's other equipment, which warms a small room noticeably;
+  the model learns how much. Readings taken while the room's own heater runs are skipped,
+  so a sensor on the whole circuit is fine. Each warm-up is also scored against what the
+  model and the learnt warm-up speed predicted; the start time follows the nearer one.
 - **Sensors that report often**: a room sensor reporting every few minutes is learnt
   from over spans of at least 9 minutes, so warm-ups count, not only quiet spells.
 - **Fresh readings from valves**: a valve reports the temperature only when it moves or

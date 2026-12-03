@@ -54,6 +54,9 @@ FALLBACK_LEAD_H = 1.0
 # Until a room's model predicts well, a room with its own heater learns how many degrees an
 # hour its warm-ups manage, and starts each one from how far the room has to go.
 RATE_WEIGHT = 0.3
+# Each warm-up is also checked against what the room's model said it would take; the
+# start time follows whichever of the two has been nearer lately.
+LEAD_ERR_WEIGHT = 0.3
 RATE_SLACK_H = 0.25
 # A warm-up aims to arrive on time, not early: a room warming while people are still
 # asleep wakes them, and a little short at the change does less harm.
@@ -211,6 +214,9 @@ class Room:
         self.name: str = conf["name"]
         self.climate: str = conf["climate"]
         self.sensor: str | None = conf.get("sensor")
+        # Power of the room's other electrical load (computers and the like), which warms it.
+        self.gains_power: str | None = conf.get("gains_power")
+        self.lead_err: dict[str, float] = {}   # how far out each way of timing warm-ups has been
         self.bedroom: bool = conf.get("bedroom", False)
         self.reads_high: dict[str, Any] | None = conf.get("valve_reads_high")
         self.warm_up_started: str | None = None   # when the last warm-up began
@@ -390,7 +396,7 @@ class Room:
             "cycle_coast": self.cycle_coast, "warm_up_started": self.warm_up_started,
             "coast_seen": self.coast_seen,
             "ramp_ahead": self.ramp_ahead, "parked": self.parked, "one_off_checked": True,
-            "warm_rate": self.warm_rate,
+            "warm_rate": self.warm_rate, "lead_err": self.lead_err,
             "stale_checked": True,
             "lift_checked": True,
             "levels": self.levels.as_dict() if self.levels else None,
@@ -465,6 +471,7 @@ class Room:
         self.warm_up_started = data.get("warm_up_started")
         self.ramp_ahead = float(data.get("ramp_ahead", RAMP_AHEAD))
         self.warm_rate = data.get("warm_rate")
+        self.lead_err = {k: float(v) for k, v in (data.get("lead_err") or {}).items()}
         if self.levels is not None:
             self.levels.load(data.get("levels"))
         # A temperature set by hand outlives a restart.
@@ -589,6 +596,11 @@ class HeatingController:
         track = partial(async_track_state_change_event, self.hass)
         track(list(climates), callback(lambda e: self._on_climate(climates[e.data["entity_id"]], e)))
         sensors = {room.sensor: room for room in self.rooms.values() if room.sensor}
+        gains = {room.gains_power: room for room in self.rooms.values() if room.gains_power}
+        if gains:
+            track(list(gains), callback(lambda e: self._on_gains(gains[e.data["entity_id"]], e)))
+            for entity, room in gains.items():
+                self._set_gains(room, self.hass.states.get(entity), now)
         if sensors:
             track(list(sensors), callback(lambda e: self._on_sensor(sensors[e.data["entity_id"]], e)))
         track(list(valves), callback(lambda e: self._on_valve(valves[e.data["entity_id"]], e)))
@@ -769,6 +781,24 @@ class HeatingController:
         out = now - since
         return (None if quiet and out < long_away else out), long_away
 
+    def _set_gains(self, room: Room, state: State | None, now: float) -> None:
+        """The room's other electrical load, in kW. A reading taken while the room's own
+        heater runs is skipped, as it may include the heater itself."""
+        if state is None or state.state in BAD_STATES or self._effective_valve(room) > 0:
+            return
+        watts = _float(state.state)
+        if watts is None:
+            return
+        if str(state.attributes.get("unit_of_measurement", "W")).lower() == "kw":
+            watts *= 1000
+        room.learner.set_equip(now, max(0.0, watts) / 1000)
+
+    @callback
+    def _on_gains(self, room: Room, event: Event) -> None:
+        new: State | None = event.data["new_state"]
+        if new is not None:
+            self._set_gains(room, new, new.last_updated.timestamp())
+
     @callback
     def _on_sensor(self, room: Room, event: Event) -> None:
         """A room thermometer of its own: the temperature the room is really at."""
@@ -945,6 +975,24 @@ class HeatingController:
             points += self._points(room, when.date() + timedelta(days=offset))
         past = [(temp, key) for at, temp, key in sorted(points) if at <= when]
         return past[-1][0] + room.comfort.get(past[-1][1], 0.0) if past else None
+
+    def _model_leads(self, room: Room) -> bool:
+        model, rate = room.lead_err.get("model"), room.lead_err.get("rate")
+        return model is not None and (rate is None or model < rate)
+
+    def _lead_guesses(self, room: Room, now: datetime, temp: float | None) -> dict[str, float]:
+        """How long the room's model and its warm-up speed each say this warm-up will take."""
+        if not room.cycle or temp is None or room.target is None:
+            return {}
+        goal = room.target - WARM_REACHED
+        guesses: dict[str, float] = {}
+        if room.warm_rate:
+            guesses["rate"] = max(0.0, goal - temp) / room.warm_rate
+        if room.learner.model.trained:
+            sun_at, wind_at = self._sky_fn(now)
+            need = room.learner.hours_to_reach(goal, self._outdoor_fn(now), 6.0, sun_at, wind_at)
+            guesses["model"] = 6.0 if need is None else need
+        return guesses
 
     def _lift_awake(self, room: Room, felt: float, when: datetime, pressed: str) -> list[str]:
         """Someone found `felt` too cold: no waking part of the day should aim below it.
@@ -1347,7 +1395,7 @@ class HeatingController:
                 break
             if temp <= target:
                 continue
-            if learner.reliable:
+            if learner.reliable and not (room.cycle and room.warm_rate and not self._model_leads(room)):
                 need = learner.hours_to_reach(temp, outdoor_at, self.max_preheat, sun_at, wind_at)
                 lead = self.max_preheat if need is None else min(
                     self.max_preheat, need * LEAD_MARGIN + LEAD_SLACK_H
@@ -1458,6 +1506,7 @@ class HeatingController:
                     "at": room.event_at, "target": room.target, "reached": None, "started": now,
                     "from": temp, "base": self._scheduled_at(room, now),
                     "by_rate": room.lead_by_rate,
+                    "guess": self._lead_guesses(room, now, temp),
                 }
                 room.warm_up_started = now.isoformat(timespec="minutes")
             if room.cycle is None:
@@ -1487,6 +1536,10 @@ class HeatingController:
         if room.cycle and reached is not None and watch.get("from") is not None:
             took = (reached - watch["started"]).total_seconds() / 3600
             rise = watch["target"] - WARM_REACHED - watch["from"]
+            for way, guess in (watch.get("guess") or {}).items():
+                miss = abs(guess - took)
+                old = room.lead_err.get(way)
+                room.lead_err[way] = miss if old is None else old + LEAD_ERR_WEIGHT * (miss - old)
             if took >= 0.25 and rise >= 0.5:
                 rate = rise / took
                 before = room.warm_rate
