@@ -85,6 +85,13 @@ class TargetSensor(_RoomSensor):
             "output_levels_learnt": (
                 {k: v + 1 for k, v in room.levels.table.items()} if room.levels else None
             ),
+            "most_output_while_in_use": (
+                room.levels.cap + 1 if room.levels and room.levels.cap is not None else None
+            ),
+            "warmth_per_kwh_by_output": (
+                {str(int(k) + 1): {"c_per_kwh": round(v[0], 2), "spells": v[1]}
+                 for k, v in room.levels.eff.items()} if room.levels else None
+            ),
             "last_feedback_reply": _reply(room)[0],
             "last_feedback_at": _reply(room)[1],
             "feedback_count": len(room.feedback_log),

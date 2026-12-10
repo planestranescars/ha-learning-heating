@@ -165,6 +165,16 @@ that takes a target temperature plus a sensor reporting the valve opening.
   (nothing is sent on a day with nothing new). Its lines are numbered, with an undo
   button for each when there are up to three, and otherwise for the first two plus
   "Undo others", where the numbers are typed in.
+- **Too hot, but below target**: "too hot" while the room is still more than 0.5° below
+  its target is about the heating, not the setpoint, so the target is left alone. A heat
+  pump room that learns its outputs then runs at most one output lower while the room is
+  in use (warm-ups before the room is wanted still run at full output); "too cold" while
+  held back raises it again. Other rooms just note it.
+- **Heat pump efficiency per output**: with `heater_power`, each spell of heat at one
+  output measures how much it warmed the room per kWh, against what the room's model says
+  it would have done without heat. Once an output has five such spells, a neighbouring
+  output that has done at least 10% better is started at instead, where it keeps up. The
+  measurements are shown on the heating target sensor as `warmth_per_kwh_by_output`.
 - **Undo a lesson**: anything learnt can be taken back, from the morning message or with
   `learning_heating.undo_lesson` (the room's latest lesson, or the one learnt at a given
   time). The change it made is reversed, keeping anything learnt since, and it no longer

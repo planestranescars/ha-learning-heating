@@ -44,6 +44,8 @@ from .weather import sun_height
 _LOGGER = logging.getLogger(__name__)
 
 TICK = timedelta(minutes=5)
+EFF_MIN_KWH = 0.05     # a spell using less than this is too small to measure
+EFF_MAX_H = 3.0        # nor is one whose settling took longer than this
 FIRST_TICK_DELAY_S = 60
 FORECAST_REFRESH = timedelta(minutes=30)
 SAVE_DELAY_S = 600
@@ -207,7 +209,7 @@ def _when(at: datetime) -> str:
 # others go back to what they were only if nothing has changed them since.
 LESSON_DICTS = ("comfort", "time_shift")
 LESSON_NUMBERS = ("extra_lead", "ramp_ahead")
-LESSON_VALUES = ("night_floor", "warm_rate")
+LESSON_VALUES = ("night_floor", "warm_rate", "output_cap")
 UNDO_HOLD = timedelta(hours=12)   # a hand setting this recent is dropped with its lesson
 
 
@@ -326,6 +328,7 @@ class Room:
         self.cycle_level: int | None = None
         self.cycle_level_since: datetime | None = None
         self.spell: dict[str, Any] | None = None
+        self.eff_watch: dict[str, Any] | None = None   # a finished spell, until the room settles
         self.comfort: dict[str, float] = {}
         self.extra_lead = 0.0
         self.night_floor: float | None = None   # learnt: kept at least this warm overnight
@@ -394,6 +397,21 @@ class Room:
         if self.next_change is not None:
             return f"Keeping {temp} until {_when(self.next_change)}"
         return f"Keeping {temp}"
+
+    @property
+    def output_cap(self) -> int | None:
+        """Most output while the room is in use, for a heat pump that learns its outputs."""
+        return self.levels.cap if self.levels is not None else None
+
+    @output_cap.setter
+    def output_cap(self, value: int | None) -> None:
+        if self.levels is not None:
+            self.levels.cap = value
+
+    @property
+    def in_use(self) -> bool:
+        """Wanted warm now, as opposed to warming up for later."""
+        return not str(self.reason).startswith("pre-heating")
 
     @property
     def valve_correction(self) -> float:
@@ -729,8 +747,8 @@ class HeatingController:
             return share if measured is None else measured
         return room.valve_open if self._zone_on.get(room.zone) else 0.0
 
-    def _measured_heater(self, room: Room) -> float | None:
-        """The heater's draw as a share of the most it has been seen to draw."""
+    def _heater_watts(self, room: Room) -> float | None:
+        """What the heater alone is drawing, from its own power sensor."""
         if not room.heater_power:
             return None
         watts = self._watts(self.hass.states.get(room.heater_power))
@@ -738,7 +756,25 @@ class HeatingController:
             return None
         if room.heater_power == room.gains_power:
             watts -= room.background_w
-        watts = max(0.0, watts)
+        return max(0.0, watts)
+
+    def _meter(self, room: Room, ts: float) -> None:
+        """Add up the energy the heater uses during a spell of heat."""
+        spell = room.spell
+        if spell is None or "began" not in spell:
+            return
+        watts = self._heater_watts(room)
+        last = spell.get("t")
+        if last is not None and ts > last:
+            spell["wh"] = spell.get("wh", 0.0) + spell.get("w", 0.0) * (ts - last) / 3600
+        if watts is not None:
+            spell["t"], spell["w"] = ts, watts
+
+    def _measured_heater(self, room: Room) -> float | None:
+        """The heater's draw as a share of the most it has been seen to draw."""
+        watts = self._heater_watts(room)
+        if watts is None:
+            return None
         if room.heater_peak is None or watts > room.heater_peak:
             room.heater_peak = watts
         return min(1.0, watts / room.heater_peak) if room.heater_peak > 0 else None
@@ -870,12 +906,14 @@ class HeatingController:
         if new is not None:
             self._set_gains(room, new, new.last_updated.timestamp())
             if room.heater_power == room.gains_power:
+                self._meter(room, new.last_updated.timestamp())
                 room.learner.set_valve(new.last_updated.timestamp(), self._effective_valve(room))
 
     @callback
     def _on_drawn(self, room: Room, event: Event) -> None:
         new: State | None = event.data["new_state"]
         if new is not None:
+            self._meter(room, new.last_updated.timestamp())
             room.learner.set_valve(new.last_updated.timestamp(), self._effective_valve(room))
 
     @callback
@@ -1962,18 +2000,25 @@ class HeatingController:
             level, since = room.cycle_level, room.cycle_level_since
             if level is not None and since is not None and room.levels is not None:
                 minutes = (now - since).total_seconds() / 60
-                if room.levels.step_up(level, minutes, temp + coast < wanted):
+                if room.levels.step_up(level, minutes, temp + coast < wanted, room.in_use):
                     await self._async_set_level(room, level + 1, now)
         elif temp < wanted - SENSED_BAND and not (
             room.coast_watch is not None and temp >= room.coast_watch[0]
         ):
             self._learn_coast(room, now, temp, done=True)
             level, warm_up = (
-                room.levels.start(self.outdoor, wanted - temp) if room.levels else (None, False)
+                room.levels.start(
+                    self.outdoor, wanted - temp, room.in_use, dt_util.as_local(now).date().isoformat(),
+                ) if room.levels else (None, False)
             )
+            spell = None
+            if level is not None:
+                spell = {
+                    "start": level, "warm_up": warm_up, "from": temp, "began": now.timestamp(),
+                    "wh": 0.0, "t": now.timestamp(), "w": 0.0,
+                }
             await self._async_cycle_to(
-                room, "heat", now, heat=self._level_setting(room, level), level=level,
-                spell={"start": level, "warm_up": warm_up} if level is not None else None,
+                room, "heat", now, heat=self._level_setting(room, level), level=level, spell=spell,
             )
         elif phase == "purge":
             await self._async_cycle_to(room, "idle", now)
@@ -1999,15 +2044,24 @@ class HeatingController:
         except HomeAssistantError as err:
             _LOGGER.warning("Could not change %s output: %s", room.name, err)
             return
+        if room.spell is not None and level != room.cycle_level:
+            room.spell["mixed"] = True   # two outputs in one spell: not a measure of either
+        more = room.cycle_level is None or level > room.cycle_level
         room.cycle_level, room.cycle_level_since = level, now
-        _LOGGER.info("%s: more output, %s fan at %s", room.name, fan, target)
+        _LOGGER.info("%s: %s output, %s fan at %s", room.name, "more" if more else "less", fan, target)
 
     def _spell_done(self, room: Room, now: datetime) -> None:
         """Learn from a spell of heat how hard to run next time in this weather."""
+        self._meter(room, now.timestamp())
         spell, room.spell = room.spell, None
         level, room.cycle_level = room.cycle_level, None
         if spell is None or level is None or room.levels is None or room.cycle_since is None:
             return
+        if "began" in spell and not spell.get("mixed") and level == spell["start"]:
+            room.eff_watch = {
+                "level": level, "from": spell["from"], "began": spell["began"],
+                "wh": spell.get("wh", 0.0),
+            }
         minutes = (now - room.cycle_since).total_seconds() / 60
         note = room.levels.spell_done(
             self.outdoor, spell["start"], level, minutes, spell["warm_up"],
@@ -2028,6 +2082,7 @@ class HeatingController:
             room.coast_watch = (at_stop, since, peak)
             return
         room.coast_watch = None
+        self._measure_spell(room, now, peak)
         # The middle of the last few, so one jump from something else warming the room
         # (someone sitting by the sensor, the sun) does not move it.
         seen = round(max(0.0, min(COAST_CAP, peak - at_stop)), 2)
@@ -2036,6 +2091,32 @@ class HeatingController:
         room.cycle_coast = statistics.median(room.coast_seen)
         if before is None or round(before, 1) != round(room.cycle_coast, 1):
             self._auto_note(room, now, f"rises {room.cycle_coast:.1f}° after the heat stops")
+        self._store.async_delay_save(self._data, SAVE_DELAY_S)
+
+    def _measure_spell(self, room: Room, now: datetime, peak: float) -> None:
+        """How much a spell at one output warmed the room per kWh it used.
+
+        The warmth is the room's peak after the spell against where the room's model
+        says it would have been with no heat at all, so a cold night and a mild one
+        measure the output alike.
+        """
+        watch, room.eff_watch = room.eff_watch, None
+        if watch is None or room.levels is None or not room.learner.reliable:
+            return
+        kwh = watch["wh"] / 1000
+        hours = (now.timestamp() - watch["began"]) / 3600
+        if kwh < EFF_MIN_KWH or not 0 < hours < EFF_MAX_H:
+            return
+        best = room.learner.best
+        sun_at, wind_at = self._sky_fn(now)
+        unheated = best.model.simulate(
+            watch["from"], 0.0, hours, 0.0, self._outdoor_fn(now), sun_at, wind_at,
+            best.equip, best.fabric,
+        )
+        warmth = peak - unheated
+        if warmth <= 0:
+            return
+        room.levels.measured(watch["level"], warmth / kwh)
         self._store.async_delay_save(self._data, SAVE_DELAY_S)
 
     def _heat_length(self, room: Room, now: datetime) -> tuple[float, tuple[float, float] | None]:
@@ -2204,8 +2285,43 @@ class HeatingController:
         if leftover is None and temp is not None and scheduled is not None:
             gap = temp - scheduled if feeling == "too_cold" else scheduled - temp
             step = max(step, min(MAX_FEEDBACK_JUMP, math.ceil((gap + COMFORT_STEP) * 2) / 2))
+        gentle_reply: str | None = None
+        recent = now - when < REPEAT_PRESS
         if repeat:
             action = "already noted"
+        elif feeling == "too_hot" and behind and room.levels is not None and recent and room.in_use:
+            # Still below its target: what felt too hot was the heating, not the setpoint.
+            cap = room.levels.gentler(room.cycle_level)
+            count = room.levels.count
+            if cap is None:
+                action = f"too warm at {temp:.1f}C, below its {target:.1f}C target: already at its gentlest"
+                gentle_reply = "Noted: it's already heating as gently as it can, so nothing more to change"
+            else:
+                action = (
+                    f"too warm at {temp:.1f}C, below its {target:.1f}C target: the heating felt too "
+                    f"strong, so while in use it now runs at no more than output {cap + 1} of {count}"
+                )
+                gentle_reply = (
+                    f"Noted: the room's still below {target:g}°, so rather than aim cooler it'll "
+                    f"heat more gently while you're here"
+                )
+                if room.cycle_phase == "heat" and room.cycle_level is not None and room.cycle_level > cap:
+                    await self._async_set_level(room, cap, now)
+        elif feeling == "too_hot" and behind and room.cycle is None and not self._in_warm_up(room, when):
+            action = f"too warm at {temp:.1f}C, below its {target:.1f}C target: not the target, so nothing changed"
+            gentle_reply = (
+                f"Noted: the room was still below {target:g}°, so the target stays as it is"
+            )
+        elif (
+            feeling == "too_cold" and behind and room.levels is not None
+            and room.levels.cap is not None and room.in_use
+        ):
+            allowed = room.levels.stronger()
+            if allowed is None or room.levels.cap is None:
+                action = "too cold while heating gently: back to full output when needed"
+            else:
+                action = f"too cold while heating gently: now up to output {allowed + 1} of {room.levels.count}"
+            gentle_reply = "Noted: it'll heat harder again while you're here"
         elif feeling == "too_hot" and self._in_warm_up(room, when) and room.extra_lead > MIN_EXTRA_LEAD_H:
             room.extra_lead = max(MIN_EXTRA_LEAD_H, room.extra_lead - LEAD_STEP_H)
             action = (
@@ -2241,7 +2357,7 @@ class HeatingController:
                 action += f"; warm-up lead cut to {round(room.extra_lead * 60)} min"
         if not repeat:
             room.calm_since = now.isoformat()
-            if not (when >= now - REPEAT_PRESS and str(room.reason).startswith("pre-heating")):
+            if gentle_reply is None and not (when >= now - REPEAT_PRESS and str(room.reason).startswith("pre-heating")):
                 self._note_timing(room, when, 1 if feeling == "too_cold" else -1)
             if feeling == "too_cold" and room.trial is not None and room.trial["period"] == period:
                 raised = room.comfort.get(period, 0.0) > offset
@@ -2255,6 +2371,8 @@ class HeatingController:
         then = "at this time of day" if now - when < REPEAT_PRESS else "at that time of day"
         if repeat:
             reply = "Already noted a few minutes ago"
+        elif gentle_reply is not None:
+            reply = gentle_reply
         elif change and leftover is not None:
             reply = f"Noted: the earlier, warmer part of the day will be {-change:g}° cooler from now on"
         elif change:
