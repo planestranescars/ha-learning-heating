@@ -162,7 +162,13 @@ that takes a target temperature plus a sensor reporting the valve opening.
   question left unanswered is asked daily three times, then after 2 and 4 days, then
   weekly; an answer puts it back to daily. At the same time, the people listed in both
   `people` and `night_check` get one message with everything learnt since the day before
-  (nothing is sent on a day with nothing new); "Not right" on it is logged.
+  (nothing is sent on a day with nothing new). Its lines are numbered, with an undo
+  button for each when there are up to three, and otherwise for the first two plus
+  "Undo others", where the numbers are typed in.
+- **Undo a lesson**: anything learnt can be taken back, from the morning message or with
+  `learning_heating.undo_lesson` (the room's latest lesson, or the one learnt at a given
+  time). The change it made is reversed, keeping anything learnt since, and it no longer
+  counts as evidence; a hand setting still in force from it is dropped too.
 - **Too cold means too cold all day**: "too cold" at 19.8° also lifts any other daytime
   entry (not the overnight one) whose learnt target is 19.8° or below, to above it.
 - **Warm-up speed**: until a room's model is good enough, a room with its own heater

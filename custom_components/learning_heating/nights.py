@@ -11,6 +11,7 @@ given at any time with each bedroom's buttons.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +31,8 @@ _LOGGER = logging.getLogger(__name__)
 
 ACTION = "LEARNING_HEATING_NIGHT"
 DIGEST_ACTION = "LEARNING_HEATING_DIGEST"
+UNDO_ACTION = "LEARNING_HEATING_UNDO"
+UNDO_BUTTONS = 3      # Android shows at most three buttons on a notification
 DIGEST_LINES = 12
 GOOD_NIGHTS = 4       # nights in a row reported fine before the question stops
 # Left unanswered, the question is asked daily this many times, then after 2, 4, ... days,
@@ -105,11 +108,13 @@ class NightCheck:
         self._store: Store = Store(hass, 1, f"{DOMAIN}.nights")
         self.last_digest: str | None = None
         self.disputed: list[str] = []   # summaries someone said were not right
+        self.digest: dict[str, Any] | None = None   # the last summary's lessons, by number
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         self.last_digest = data.get("last_digest")
         self.disputed = list(data.get("disputed", []))[-20:]
+        self.digest = data.get("digest")
         for person, saved in data.get("people", {}).items():
             if person in self.sleepers:
                 self.sleepers[person].load(saved, self.bedrooms)
@@ -154,30 +159,28 @@ class NightCheck:
         await self._async_digest()
         self._save()
 
-    def _learnt_since(self, since: datetime) -> list[str]:
-        lines: list[tuple[str, str]] = []
-        for room in self.controller.rooms.values():
-            entries = [(e.get("time"), e.get("text")) for e in room.auto_log]
-            entries += [(e.get("time"), e.get("action")) for e in room.feedback_log]
-            for when, text in entries:
-                at = dt_util.parse_datetime(when or "")
-                if at is not None and at > since and text:
-                    lines.append((at.isoformat(), f"{room.name}: {text}"))
-        return [text for _, text in sorted(lines)]
-
     async def _async_digest(self) -> None:
         """Once a day, tell the household's own people what the heating has learnt."""
         now = dt_util.now()
         since = dt_util.parse_datetime(self.last_digest or "") or now - timedelta(days=1)
         self.last_digest = now.isoformat(timespec="minutes")
-        lines = self._learnt_since(since)
-        if not lines:
+        lessons = self.controller.lessons_since(since)
+        if not lessons:
             return
-        more = len(lines) - DIGEST_LINES
-        text = "\n".join(f"• {line}" for line in lines[:DIGEST_LINES])
+        shown = lessons[:DIGEST_LINES]
+        stamp = dt_util.as_local(now).date().isoformat()
+        self.digest = {
+            "stamp": stamp, "ids": [self.controller.lesson_id(room, item) for _, room, item in shown],
+        }
+        text = "\n".join(
+            f"{number}. {room.name}: {item.get('text') or item.get('action')}"
+            for number, (_, room, item) in enumerate(shown, 1)
+        )
+        more = len(lessons) - len(shown)
         if more > 0:
             text += f"\n… and {more} more on the heating page"
-        stamp = dt_util.as_local(now).date().isoformat()
+        if len(shown) > UNDO_BUTTONS:
+            text += "\nTo undo others, tap Undo others and type their numbers."
         for sleeper in self.sleepers.values():
             if sleeper.person not in self.controller.people:
                 continue
@@ -186,7 +189,7 @@ class NightCheck:
                 domain, service = "notify", domain
             data: dict[str, Any] = {
                 "tag": f"{DOMAIN}_digest", "channel": CHANNEL, "importance": "default",
-                "actions": [{"action": f"{DIGEST_ACTION}|{stamp}", "title": "Not right"}],
+                "actions": self._undo_buttons(stamp, len(shown)),
             }
             if self.open:
                 data["clickAction"] = data["url"] = self.open
@@ -198,6 +201,59 @@ class NightCheck:
                 )
             except HomeAssistantError as err:
                 _LOGGER.warning("Could not send the heating summary: %s", err)
+
+    @staticmethod
+    def _undo_buttons(stamp: str, count: int) -> list[dict[str, str]]:
+        if count == 1:
+            return [{"action": f"{UNDO_ACTION}|{stamp}|1", "title": "Undo"}]
+        if count <= UNDO_BUTTONS:
+            return [
+                {"action": f"{UNDO_ACTION}|{stamp}|{i}", "title": f"Undo {i}"}
+                for i in range(1, count + 1)
+            ]
+        return [
+            {"action": f"{UNDO_ACTION}|{stamp}|1", "title": "Undo 1"},
+            {"action": f"{UNDO_ACTION}|{stamp}|2", "title": "Undo 2"},
+            {
+                # Android answers with the typed text under the action REPLY; iOS uses
+                # textInput behaviour on the button.
+                "action": "REPLY", "title": "Undo others", "behavior": "textInput",
+                "textInputButtonTitle": "Undo", "textInputPlaceholder": "Numbers, e.g. 3 5",
+            },
+        ]
+
+    async def _async_undo(self, stamp: str | None, numbers: list[int] | None, user_id: str | None) -> None:
+        """Undo lessons from the morning summary, by their numbers in it (None: all)."""
+        digest = self.digest or {}
+        ids = list(digest.get("ids") or [])
+        if stamp is not None and digest.get("stamp") != stamp:
+            message = "That summary is out of date: undo from the latest one instead"
+        else:
+            chosen = ids if numbers is None else [ids[i - 1] for i in numbers if 0 < i <= len(ids)]
+            done = await self.controller.async_undo(chosen)
+            message = (
+                "Undone:\n" + "\n".join(f"• {line}" for line in done) if done
+                else "Nothing to undo there"
+            )
+        _LOGGER.info("Heating summary undo: %s", message)
+        person = self.person_for_user(user_id)
+        targets = [self.sleepers[person]] if person in self.sleepers else [
+            s for s in self.sleepers.values() if s.person in self.controller.people
+        ]
+        for sleeper in targets:
+            domain, _, service = sleeper.notify.partition(".")
+            if not service:
+                domain, service = "notify", domain
+            try:
+                await self.hass.services.async_call(
+                    domain, service,
+                    {"title": "Heating", "message": message,
+                     "data": {"tag": f"{DOMAIN}_undo", "channel": CHANNEL, "importance": "default"}},
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.warning("Could not confirm the undo: %s", err)
+        self._save()
 
     async def _async_ask_one(self, sleeper: Sleeper, today: str, save: bool = True) -> None:
         if sleeper.settled or sleeper.room is None or today in (sleeper.asked, sleeper.answered):
@@ -241,6 +297,17 @@ class NightCheck:
     @callback
     def _on_action(self, event: Event) -> None:
         parts = str(event.data.get("action", "")).split("|")
+        if len(parts) == 3 and parts[0] == UNDO_ACTION and parts[2].isdigit():
+            self.hass.async_create_task(
+                self._async_undo(parts[1], [int(parts[2])], event.context.user_id)
+            )
+            return
+        if parts[0] == "REPLY" and event.data.get("tag") in (None, f"{DOMAIN}_digest"):
+            typed = str(event.data.get("reply_text") or event.data.get("textInput") or "").lower()
+            if re.fullmatch(r"[\d\s,.&and]+|all", typed.strip()) and self.digest:
+                numbers = None if typed.strip() == "all" else [int(d) for d in re.findall(r"\d+", typed)]
+                self.hass.async_create_task(self._async_undo(None, numbers, event.context.user_id))
+            return
         if len(parts) == 2 and parts[0] == DIGEST_ACTION:
             self.disputed = (self.disputed + [parts[1]])[-20:]
             _LOGGER.warning("The heating summary of %s was marked not right", parts[1])
@@ -307,6 +374,7 @@ class NightCheck:
             lambda: {
                 "people": {p: s.as_dict() for p, s in self.sleepers.items()},
                 "last_digest": self.last_digest, "disputed": self.disputed,
+                "digest": self.digest,
             },
             10,
         )

@@ -90,3 +90,22 @@ reset_feedback:
       example: kitchen
       selector:
         text:
+
+undo_lesson:
+  name: Undo a lesson
+  description: >-
+    Take back something a room learnt, such as a hand change made by someone who
+    should not have. Undoes the room's latest lesson, or the one learnt nearest the
+    time given (within 30 minutes). A hand setting still in force from it is dropped.
+  fields:
+    room:
+      name: Room
+      required: true
+      example: kitchen
+      selector:
+        text:
+    when:
+      name: Learnt at
+      description: Leave empty for the latest.
+      selector:
+        datetime:

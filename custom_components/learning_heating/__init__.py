@@ -146,6 +146,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async def reset_feedback(call: ServiceCall) -> None:
         await controller.async_reset_feedback(room_for(call))
 
+    async def undo_lesson(call: ServiceCall) -> ServiceResponse:
+        done = await controller.async_undo_in_room(room_for(call), call.data.get("when"))
+        if done is None:
+            raise ServiceValidationError("Nothing learnt there to undo")
+        return {"undone": done} if call.return_response else None
+
     async def resume(call: ServiceCall) -> None:
         await controller.async_resume(room_for(call))
 
@@ -171,6 +177,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     room_schema = vol.Schema({vol.Required("room"): cv.string})
     hass.services.async_register(DOMAIN, "reset_feedback", reset_feedback, schema=room_schema)
     hass.services.async_register(DOMAIN, "resume", resume, schema=room_schema)
+    hass.services.async_register(
+        DOMAIN, "undo_lesson", undo_lesson,
+        schema=vol.Schema({vol.Required("room"): cv.string, vol.Optional("when"): cv.datetime}),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     controller.async_start()
     if controller.nights is not None:
         controller.nights.async_start()

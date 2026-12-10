@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import re
@@ -201,6 +202,34 @@ def _when(at: datetime) -> str:
     return f"{at:%a %H:%M}"
 
 
+# What a lesson can change in a room, so that it can be taken back. Numbers in the first
+# group are undone by the amount the lesson moved them, keeping later lessons; the
+# others go back to what they were only if nothing has changed them since.
+LESSON_DICTS = ("comfort", "time_shift")
+LESSON_NUMBERS = ("extra_lead", "ramp_ahead")
+LESSON_VALUES = ("night_floor", "warm_rate")
+UNDO_HOLD = timedelta(hours=12)   # a hand setting this recent is dropped with its lesson
+
+
+def lesson_state(room: "Room") -> dict[str, Any]:
+    state: dict[str, Any] = {f: dict(getattr(room, f)) for f in LESSON_DICTS}
+    state.update({f: getattr(room, f) for f in LESSON_NUMBERS + LESSON_VALUES})
+    return state
+
+
+def _reverted(current: Any, old: Any, new: Any, numeric: bool) -> tuple[bool, Any]:
+    """The value once a change from `old` to `new` is taken back from `current`."""
+    if current == new:
+        return True, old
+    if not numeric:
+        return False, current
+    return True, round((current or 0) - ((new or 0) - (old or 0)), 2)
+
+
+def lesson_text(item: dict[str, Any]) -> str:
+    return str(item.get("text") or item.get("action") or "")
+
+
 def _float(value: Any) -> float | None:
     try:
         return float(value)
@@ -302,6 +331,7 @@ class Room:
         self.parked = False      # heaters switched off by us while only the minimum is wanted
         self.lift_checked = False
         self.unparking = False
+        self.seen: dict[str, Any] | None = None   # learnt settings when last logged
 
     @property
     def summary(self) -> str:
@@ -481,6 +511,7 @@ class Room:
         self.lead_err = {k: float(v) for k, v in (data.get("lead_err") or {}).items()}
         if self.levels is not None:
             self.levels.load(data.get("levels"))
+        self.seen = lesson_state(self)
         # A temperature set by hand outlives a restart.
         hold = data.get("hold") or {}
         until = dt_util.parse_datetime(hold.get("until") or "")
@@ -1318,7 +1349,7 @@ class HeatingController:
                     "a one-off, learnt only if it happens again another day"
                 ),
             }
-            room.feedback_log = (room.feedback_log + [entry])[-FEEDBACK_LOG_SIZE:]
+            self._add_feedback(room, entry)
             self._store.async_delay_save(self._data, SAVE_DELAY_S)
             _LOGGER.info("%s: %s", room.name, entry["action"])
             return
@@ -1348,7 +1379,7 @@ class HeatingController:
                 f"{'raised' if change > 0 else 'lowered'} the {period} target by {change:+.1f}C"
             ),
         }
-        room.feedback_log = (room.feedback_log + [entry])[-FEEDBACK_LOG_SIZE:]
+        self._add_feedback(room, entry)
         self._store.async_delay_save(self._data, SAVE_DELAY_S)
         _LOGGER.info("%s: %s", room.name, entry["action"])
 
@@ -1517,6 +1548,8 @@ class HeatingController:
                 if room.zone is None and not room.cycle:
                     room.learner.set_valve(now.timestamp(), self._effective_valve(room))
             self._score(now)
+            for room in self.rooms.values():
+                room.seen = lesson_state(room)
             async_dispatcher_send(self.hass, SIGNAL_UPDATE)
 
     def _watch_warm_up(self, room: Room, now: datetime) -> None:
@@ -2213,6 +2246,7 @@ class HeatingController:
             "period": period,
             "action": action,
         }
+        entry["changed"] = self._take_changes(room)
         await self.async_tick()
         if nudge and room.quiet_window(now):
             entry["action"] = action = f"{action}; nothing changed now, as it is quiet hours"
@@ -2224,7 +2258,7 @@ class HeatingController:
                 f"{action}; set to {room.target:g}°C until {_when(room.override_until)}"
             )
             entry["reply"] = f"{reply}. Set to {room.target:g}° until {_when(room.override_until)}"
-        room.feedback_log = (room.feedback_log + [entry])[-FEEDBACK_LOG_SIZE:]
+        self._add_feedback(room, entry)
         _LOGGER.info("%s feedback %s at %s: %s", room.name, feeling, entry["time"], action)
         await self._async_save()
         async_dispatcher_send(self.hass, SIGNAL_UPDATE)
@@ -2332,7 +2366,7 @@ class HeatingController:
             "action": action, "undo": undo,
         })
         room.calm_since = now.isoformat()
-        room.feedback_log = (room.feedback_log + [entry])[-FEEDBACK_LOG_SIZE:]
+        self._add_feedback(room, entry)
         _LOGGER.info("%s night feedback %s: %s", room.name, feeling, action)
         await self._async_night_done(room)
         return entry
@@ -2434,9 +2468,11 @@ class HeatingController:
         )
 
     def _auto_note(self, room: Room, now: datetime, text: str) -> None:
-        room.auto_log = (
-            room.auto_log + [{"time": now.isoformat(timespec="minutes"), "text": text}]
-        )[-AUTO_LOG_SIZE:]
+        entry: dict[str, Any] = {"time": now.isoformat(timespec="minutes"), "text": text}
+        changed = self._take_changes(room)
+        if changed:
+            entry["changed"] = changed
+        room.auto_log = (room.auto_log + [entry])[-AUTO_LOG_SIZE:]
         self._store.async_delay_save(self._data, SAVE_DELAY_S)
         _LOGGER.info("%s: %s", room.name, text)
 
@@ -2479,6 +2515,149 @@ class HeatingController:
         room.resume_requested = True
         _LOGGER.info("%s resumed its schedule", room.name)
         await self.async_tick()
+
+    def _take_changes(self, room: Room) -> dict[str, Any]:
+        """What the room's learnt settings changed by since the last lesson was logged."""
+        before, after = room.seen, lesson_state(room)
+        room.seen = after
+        if before is None:
+            return {}
+        changed: dict[str, Any] = {}
+        for field in LESSON_DICTS:
+            diff = {
+                key: [before[field].get(key), after[field].get(key)]
+                for key in set(before[field]) | set(after[field])
+                if before[field].get(key) != after[field].get(key)
+            }
+            if diff:
+                changed[field] = diff
+        for field in LESSON_NUMBERS + LESSON_VALUES:
+            if before[field] != after[field]:
+                changed[field] = [before[field], after[field]]
+        return changed
+
+    def _add_feedback(self, room: Room, entry: dict[str, Any]) -> None:
+        changed = entry.pop("changed", None)
+        if changed is None:
+            changed = self._take_changes(room)
+        if changed:
+            entry["changed"] = changed
+        room.feedback_log = (room.feedback_log + [entry])[-FEEDBACK_LOG_SIZE:]
+
+    @staticmethod
+    def lesson_id(room: Room, item: dict[str, Any]) -> str:
+        if item.get("id"):
+            return str(item["id"])
+        text = item.get("text") or item.get("action") or ""
+        return hashlib.sha1(f"{room.slug}|{item.get('time')}|{text}".encode()).hexdigest()[:8]
+
+    def lessons_since(self, since: datetime) -> list[tuple[datetime, Room, dict[str, Any]]]:
+        """Everything learnt since then, oldest first, leaving out what was undone."""
+        found = []
+        for room in self.rooms.values():
+            for item in room.auto_log + room.feedback_log:
+                at = dt_util.parse_datetime(item.get("time") or "")
+                if at is not None and at > since and lesson_text(item) and not item.get("undone"):
+                    found.append((at, room, item))
+        return sorted(found, key=lambda found: found[0])
+
+    @staticmethod
+    def _guess_changes(room: Room, item: dict[str, Any]) -> dict[str, Any]:
+        """For lessons logged before changes were recorded: read it from the words."""
+        found = re.search(r"target by ([+-]?[\d.]+)C", lesson_text(item))
+        period = item.get("period")
+        if found is None or period is None:
+            return {}
+        now = room.comfort.get(period, 0.0)
+        return {"comfort": {period: [round(now - float(found.group(1)), 2), now]}}
+
+    def _change_back(self, room: Room, changed: dict[str, Any]) -> bool:
+        undid = False
+        for field in LESSON_DICTS:
+            values = getattr(room, field)
+            limit = COMFORT_LIMIT if field == "comfort" else TIMING_LIMIT
+            for key, (old, new) in (changed.get(field) or {}).items():
+                ok, value = _reverted(values.get(key), old, new, numeric=True)
+                if not ok:
+                    continue
+                value = max(-limit, min(limit, value or 0))
+                if field == "time_shift":
+                    value = int(round(value))
+                if value:
+                    values[key] = value
+                else:
+                    values.pop(key, None)
+                undid = True
+        for field in LESSON_NUMBERS + LESSON_VALUES:
+            if field not in changed:
+                continue
+            old, new = changed[field]
+            ok, value = _reverted(getattr(room, field), old, new, field in LESSON_NUMBERS)
+            if not ok:
+                continue
+            if field == "ramp_ahead":
+                value = max(RAMP_MIN, min(RAMP_MAX, value))
+            setattr(room, field, value)
+            undid = True
+        return undid
+
+    def undo_lesson(self, lesson_id: str) -> str | None:
+        """Take back one lesson: what it changed, and its weight as evidence later on."""
+        now = dt_util.now()
+        for room in self.rooms.values():
+            for item in room.auto_log + room.feedback_log:
+                if self.lesson_id(room, item) != lesson_id:
+                    continue
+                text = lesson_text(item)
+                if item.get("undone"):
+                    return f"{room.name}: {text} (already undone)"
+                changed = item.get("changed") or self._guess_changes(room, item)
+                undid = self._change_back(room, changed) if changed else False
+                item["id"] = lesson_id
+                item["undone"] = now.isoformat(timespec="minutes")
+                item["text" if "text" in item else "action"] = f"{text} (undone)"
+                if "feeling" in item:
+                    # No longer counts towards repeats, one-offs or a step's timing.
+                    item["feeling"] = "undone"
+                    item.pop("undo", None)
+                    room.timing = [e for e in room.timing if e.get("time") != item.get("time")]
+                at = dt_util.parse_datetime(item.get("time") or "")
+                if (
+                    "by hand" in text and room.override_until is not None
+                    and at is not None and now - at < UNDO_HOLD
+                ):
+                    room.override_until = None
+                    room.resume_requested = True
+                room.seen = lesson_state(room)
+                _LOGGER.info("%s: undid '%s'", room.name, text)
+                return f"{room.name}: {text}" + ("" if undid else " (it had changed no setting)")
+        return None
+
+    async def async_undo(self, lesson_ids: list[str]) -> list[str]:
+        done = [text for text in map(self.undo_lesson, lesson_ids) if text]
+        if done:
+            await self._async_save()
+            await self.async_tick()
+        return done
+
+    async def async_undo_in_room(self, room: Room, when: datetime | None) -> str | None:
+        """Undo the room's latest lesson, or the one learnt nearest a given time."""
+        items = [
+            (at, item) for item in room.auto_log + room.feedback_log
+            if not item.get("undone") and lesson_text(item)
+            and (at := dt_util.parse_datetime(item.get("time") or "")) is not None
+        ]
+        if not items:
+            return None
+        if when is None:
+            _, item = max(items, key=lambda pair: pair[0])
+        else:
+            when = dt_util.as_utc(when if when.tzinfo else when.replace(tzinfo=dt_util.get_default_time_zone()))
+            gap, item = min(((abs(at - when), item) for at, item in items), key=lambda pair: pair[0])
+            if gap > timedelta(minutes=30):
+                return None
+        done = await self.async_undo([self.lesson_id(room, item)])
+        return done[0] if done else None
 
     async def async_reset_feedback(self, room: Room) -> None:
         room.comfort = {}
