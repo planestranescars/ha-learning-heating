@@ -29,6 +29,7 @@ side by side and the best-predicting pair is used.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -36,6 +37,7 @@ LAGS_H = (0.0, 0.25, 0.5, 1.5)
 FABRIC_TAUS_H = (3.0, 12.0)
 DEFAULT_LAG_H = 0.5
 DEFAULT_TAU_H = 12.0
+FABRIC_KEEP_S = 12 * 3600   # a saved fabric temperature older than this is not trusted
 BOUNDS = (
     (0.1, 15.0), (0.01, 1.0), (-0.5, 2.0), (0.0, 3.0), (0.0, 0.3), (0.0, 10.0), (0.0, 5.0),
 )
@@ -326,7 +328,8 @@ class Tracker:
         self.last_temp_time = now
         self.estimate = temp
         if self.anchor_temp is None or self.anchor_time is None or self.anchor_fabric is None:
-            self.fabric = temp
+            if self.fabric is None:   # unless carried over from before a restart
+                self.fabric = temp
         else:
             hours = (now - self.anchor_time) / 3600
             if hours < MIN_INTERVAL_H:
@@ -467,6 +470,9 @@ class RoomLearner:
         return {
             "models": [m.as_dict() for m in self.models], "naive_mse": self.naive_mse,
             "anchored": True,
+            # The fabric's temperature is slow to learn again from the air alone, so it
+            # outlives a restart.
+            "fabric": [t.fabric for t in self.trackers], "fabric_at": self.trackers[0].time,
         }
 
     @classmethod
@@ -483,4 +489,12 @@ class RoomLearner:
                 models.append(
                     RoomModel.from_dict(match, tau) if match else RoomModel(lag=lag, tau=tau)
                 )
-        return cls(models, data.get("naive_mse"))
+        learner = cls(models, data.get("naive_mse"))
+        fabric, at = data.get("fabric"), data.get("fabric_at")
+        if (
+            isinstance(fabric, list) and len(fabric) == len(learner.trackers) and at is not None
+            and 0 <= time.time() - float(at) <= FABRIC_KEEP_S
+        ):
+            for tracker, value in zip(learner.trackers, fabric):
+                tracker.fabric = None if value is None else float(value)
+        return learner

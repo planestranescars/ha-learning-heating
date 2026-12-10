@@ -173,7 +173,9 @@ that takes a target temperature plus a sensor reporting the valve opening.
   entry (not the overnight one) whose learnt target is 19.8° or below, to above it.
 - **Warm-up speed**: until a room's model is good enough, a room with its own heater
   (`cycle`) learns how many degrees an hour its warm-ups manage, and starts each one from
-  how far the room is below the target, not a fixed time ahead.
+  how far the room is below the target, not a fixed time ahead. A warm-up still short
+  when wanted teaches the speed too. A head start learnt on top of one way of timing
+  (the model, the warm-up speed or the fixed lead) is not carried over to another.
 - **Other electrical load** (optional, per room): `gains_power: sensor.x` names a power
   sensor (W or kW) for the room's other equipment, which warms a small room noticeably;
   the model learns how much. Readings taken while the room's own heater runs are skipped,
