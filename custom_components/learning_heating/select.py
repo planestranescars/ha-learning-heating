@@ -8,7 +8,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_UPDATE
-from .controller import HeatingController
+from .controller import KEEP_WARM_HOURS, HeatingController, Room
 from .nights import GOOD_NIGHTS, NightCheck
 
 
@@ -18,10 +18,56 @@ async def async_setup_platform(
     if discovery_info is None:
         return
     controller: HeatingController = hass.data[DOMAIN]
+    entities: list[SelectEntity] = [KeepWarm(controller, room) for room in controller.rooms.values()]
     nights = controller.nights
-    if nights is None or not nights.bedrooms:
-        return
-    async_add_entities([SleepsIn(nights, person) for person in nights.sleepers])
+    if nights is not None and nights.bedrooms:
+        entities += [SleepsIn(nights, person) for person in nights.sleepers]
+    async_add_entities(entities)
+
+
+OFF = "Off"
+
+
+def _option(hours: int) -> str:
+    return f"{hours} h"
+
+
+class KeepWarm(SelectEntity):
+    """Keep a room at its warmest scheduled temperature for a number of hours."""
+
+    _attr_should_poll = False
+    _attr_icon = "mdi:radiator"
+
+    def __init__(self, controller: HeatingController, room: Room) -> None:
+        self.controller = controller
+        self.room = room
+        self._attr_name = f"{room.name} keep warm"
+        self._attr_unique_id = f"{DOMAIN}_{room.slug}_keep_warm"
+        self._attr_options = [OFF] + [_option(h) for h in KEEP_WARM_HOURS]
+
+    @property
+    def current_option(self) -> str:
+        hours = self.room.keep_warm_hours
+        if not hours or self.room.override_until is None:
+            return OFF
+        return _option(hours) if hours in KEEP_WARM_HOURS else OFF
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        on = self.current_option != OFF
+        return {
+            "until": self.room.override_until.isoformat() if on else None,
+            "temperature": self.room.target if on else None,
+        }
+
+    async def async_select_option(self, option: str) -> None:
+        hours = 0 if option == OFF else int(option.split()[0])
+        await self.controller.async_keep_warm(self.room, hours)
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_UPDATE, self.async_write_ha_state)
+        )
 
 
 class SleepsIn(SelectEntity):

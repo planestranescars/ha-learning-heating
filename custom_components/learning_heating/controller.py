@@ -210,6 +210,8 @@ def _when(at: datetime) -> str:
 LESSON_DICTS = ("comfort", "time_shift")
 LESSON_NUMBERS = ("extra_lead", "ramp_ahead")
 LESSON_VALUES = ("night_floor", "warm_rate", "output_cap")
+REASON_KEEP_WARM = "keep warm"
+KEEP_WARM_HOURS = (1, 2, 3, 4, 6, 8)
 UNDO_HOLD = timedelta(hours=12)   # a hand setting this recent is dropped with its lesson
 
 
@@ -307,6 +309,7 @@ class Room:
         self.lead_source: str | None = None   # what timed the next warm-up: model, rate or fixed
         self.extra_for: str | None = None     # which of those extra_lead was learnt against
         self.override_until: datetime | None = None
+        self.keep_warm_hours: int | None = None   # a hold asked for with "keep warm"
         self.last_write: tuple[float, datetime] | None = None
         self.recent_writes: list[tuple[float, datetime]] = []
         self.nudged_at: datetime | None = None
@@ -373,6 +376,8 @@ class Room:
         if self.target is None or self.reason == "starting":
             return "Starting up"
         temp = f"{self.target:g}°"
+        if self.override_until is not None and self.keep_warm_hours:
+            return f"Kept warm at {temp} until {_when(self.override_until)}"
         if self.override_until is not None:
             return f"Set by hand to {temp} until {_when(self.override_until)}"
         if self.parked:
@@ -457,7 +462,7 @@ class Room:
             "lift_checked": True,
             "levels": self.levels.as_dict() if self.levels else None,
             "hold": (
-                {"until": self.override_until.isoformat(), "target": self.target}
+                {"until": self.override_until.isoformat(), "target": self.target, "keep_warm": self.keep_warm_hours}
                 if self.override_until is not None and self.target is not None else None
             ),
         }
@@ -540,6 +545,9 @@ class Room:
             self.override_until = until
             self.target = self.setpoint = float(hold["target"])
             self.reason = "manual override"
+            if hold.get("keep_warm"):
+                self.keep_warm_hours = int(hold["keep_warm"])
+                self.reason = REASON_KEEP_WARM
         # Forget what was learnt about parts of the day the schedule no longer has.
         known = scheduled_temps(self.schedule)
         self.comfort = {k: v for k, v in self.comfort.items() if k in known}
@@ -709,6 +717,7 @@ class HeatingController:
         room.override_until = room.next_change or now + OVERRIDE_FALLBACK
         room.target = current
         room.reason = "manual override"
+        room.keep_warm_hours = None
         _LOGGER.info(
             "%s is at %.1f, not %.1f as last set; holding until %s",
             room.name, current, expected, room.override_until.strftime("%a %H:%M"),
@@ -988,6 +997,7 @@ class HeatingController:
         self._hand_change(room, now, target, room.target)
         room.target = target
         room.reason = "manual override"
+        room.keep_warm_hours = None
         self._store.async_delay_save(self._data, SAVE_DELAY_S)
         _LOGGER.info(
             "%s set to %.1f outside the controller; holding until %s",
@@ -1197,6 +1207,7 @@ class HeatingController:
                 room.easing = False
                 return
             room.override_until = None
+            room.keep_warm_hours = None
 
         out, long_away = self._room_out(room, now, quiet is not None)
         if not room.occupied:
@@ -1764,6 +1775,7 @@ class HeatingController:
                 room.override_until = room.next_change or now + OVERRIDE_FALLBACK
                 room.target = _float(state.attributes.get(ATTR_TEMPERATURE)) or room.target
                 room.reason = "manual override"
+                room.keep_warm_hours = None
                 self._store.async_delay_save(self._data, SAVE_DELAY_S)
                 _LOGGER.info("%s switched back on by hand; holding until %s", room.name, _when(room.override_until))
                 return
@@ -2654,15 +2666,49 @@ class HeatingController:
             room.target = room.setpoint = _round_target(temp)
             room.easing = False
             room.reason = "manual override"
+            room.keep_warm_hours = None
             self._store.async_delay_save(self._data, SAVE_DELAY_S)
             state = self.hass.states.get(room.climate)
             if self.enabled and state is not None and state.state not in BAD_STATES and not room.cycle:
                 self._unchecked.discard(room.slug)
                 await self._async_write(room, state, now)
 
+    def keep_warm_target(self, room: Room, now: datetime) -> float | None:
+        """The warmest the room's schedule has it today (with what it has learnt), or on
+        its nearest day with a schedule; never cooler than it is meant to be now."""
+        points = self.timeline(room, now)
+        today = [temp for at, temp in points if at.date() == now.date()]
+        warmest = max(today or [temp for _, temp in points] or [room.target or room.setback])
+        return _round_target(max(warmest, room.target or warmest))
+
+    async def async_keep_warm(self, room: Room, hours: int) -> None:
+        """Hold the room at its warmest scheduled temperature for some hours, through any
+        schedule change, away or unoccupied. Nothing is learnt from it; "resume schedule",
+        a change by hand or hours 0 ends it."""
+        if not hours:
+            if room.keep_warm_hours:
+                await self.async_resume(room)
+            return
+        async with self._lock:
+            now = dt_util.now()
+            room.override_until = now + timedelta(hours=hours)
+            room.target = room.setpoint = self.keep_warm_target(room, now)
+            room.keep_warm_hours = int(hours)
+            room.easing = False
+            room.reason = REASON_KEEP_WARM
+            self._store.async_delay_save(self._data, SAVE_DELAY_S)
+            _LOGGER.info("%s kept warm at %.1f until %s", room.name, room.target, _when(room.override_until))
+            state = self.hass.states.get(room.climate)
+            if self.enabled and state is not None and state.state not in BAD_STATES and not room.cycle:
+                self._unchecked.discard(room.slug)
+                await self._async_write(room, state, now)
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+        await self.async_tick()
+
     async def async_resume(self, room: Room) -> None:
         """Drop a manual override (or hand-set Off) and go back to the plan now."""
         room.override_until = None
+        room.keep_warm_hours = None
         room.resume_requested = True
         _LOGGER.info("%s resumed its schedule", room.name)
         await self.async_tick()
@@ -2782,6 +2828,7 @@ class HeatingController:
                     and at is not None and now - at < UNDO_HOLD
                 ):
                     room.override_until = None
+                    room.keep_warm_hours = None
                     room.resume_requested = True
                 room.seen = lesson_state(room)
                 _LOGGER.info("%s: undid '%s'", room.name, text)

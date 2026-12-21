@@ -232,7 +232,8 @@ Per room:
 | `sensor.<room>_warm_up_rate` | Learnt warm-up rate in °C/h, with heat loss, gains, radiator lag and prediction error as attributes |
 | `switch.<room>_occupied` | Off holds the room at its setback temperature |
 | `button.<room>_too_hot` / `button.<room>_too_cold` | Comfort feedback for right now |
-| `button.<room>_resume_schedule` | Ends a manual change; only available while the room is held by one |
+| `button.<room>_resume_schedule` | Ends a manual change or keep warm; only available while the room is held by one |
+| `select.<room>_keep_warm` | Off / 1–8 h: keeps the room at its warmest scheduled temperature for that long (see "Keep warm") |
 | `sensor.<room>_heating_energy_today` | Electric rooms with `power` set: estimated kWh today, from rated power and whether each heater is below its setting. Not a meter reading. Yesterday's total and, with `energy_price`, the cost are attributes |
 
 Plus `switch.learning_heating_control`: off stops all valve writes (valves keep their
@@ -247,6 +248,8 @@ last setting).
   optional `person`. How last night was in a bedroom; see "How the night was".
 - `learning_heating.resume`: `room`. Ends a manual change, or a valve switched off by
   hand, and returns the room to its plan straight away.
+- `learning_heating.keep_warm`: `room`, `hours` (0–24). Keeps the room warm for that
+  long; 0 ends it. See "Keep warm".
 - `learning_heating.reset_feedback`: `room`. Forgets that room's feedback adjustments.
 
 ## Manual changes
@@ -257,6 +260,17 @@ has none. A valve switched to Off by hand stays off. While held, the room keeps
 learning but its valve isn't touched, ahead of occupancy and warm-weather rules.
 Press the room's **resume schedule** button (or call `learning_heating.resume`) to
 end it early.
+
+## Keep warm
+
+Each room's **keep warm** dropdown (Off, 1, 2, 3, 4, 6 or 8 h) holds the room at the
+warmest temperature in its schedule for today, with what it has learnt from feedback
+(never cooler than it is meant to be right now), for that many hours. It carries on
+through schedule changes and while nobody is in. Nothing is learnt from it. It ends
+when the time is up, when the dropdown goes back to Off, when **resume schedule** is
+pressed, or when the room is changed by hand (which then holds as usual). Quiet hours
+still apply: nothing is sent while a room is quiet. `learning_heating.keep_warm` does
+the same from an automation or script.
 
 ## The model
 

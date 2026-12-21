@@ -109,3 +109,26 @@ undo_lesson:
       description: Leave empty for the latest.
       selector:
         datetime:
+
+keep_warm:
+  name: Keep warm
+  description: >-
+    Keep a room at the warmest temperature in its schedule for some hours, through
+    schedule changes and while nobody is in. Nothing is learnt from it. Hours 0, a
+    change by hand or "resume schedule" ends it.
+  fields:
+    room:
+      name: Room
+      required: true
+      example: lounge
+      selector:
+        text:
+    hours:
+      name: Hours
+      required: true
+      example: 3
+      selector:
+        number:
+          min: 0
+          max: 24
+          unit_of_measurement: h

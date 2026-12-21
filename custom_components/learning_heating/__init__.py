@@ -155,6 +155,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async def resume(call: ServiceCall) -> None:
         await controller.async_resume(room_for(call))
 
+    async def keep_warm(call: ServiceCall) -> None:
+        await controller.async_keep_warm(room_for(call), call.data["hours"])
+
     hass.services.async_register(
         DOMAIN, "feedback", feedback,
         schema=vol.Schema({
@@ -177,6 +180,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     room_schema = vol.Schema({vol.Required("room"): cv.string})
     hass.services.async_register(DOMAIN, "reset_feedback", reset_feedback, schema=room_schema)
     hass.services.async_register(DOMAIN, "resume", resume, schema=room_schema)
+    hass.services.async_register(
+        DOMAIN, "keep_warm", keep_warm,
+        schema=vol.Schema({
+            vol.Required("room"): cv.string,
+            vol.Required("hours"): vol.All(vol.Coerce(int), vol.Range(min=0, max=24)),
+        }),
+    )
     hass.services.async_register(
         DOMAIN, "undo_lesson", undo_lesson,
         schema=vol.Schema({vol.Required("room"): cv.string, vol.Optional("when"): cv.datetime}),
